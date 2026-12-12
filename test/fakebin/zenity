@@ -1,0 +1,10 @@
+#!/bin/sh
+# Test double for zenity: a password prompt prints $FAKE_PW (or $FAKE_ENTRY for
+# text entry); a yes/no window is allowed unless $FAKE_DENY=1.
+case "$*" in
+  *--question*|*--confirm*)
+    if [ "$FAKE_DENY" = "1" ]; then exit 1; fi
+    exit 0 ;;
+esac
+if [ -n "$FAKE_ENTRY" ]; then printf '%s\n' "$FAKE_ENTRY"; else printf '%s\n' "$FAKE_PW"; fi
+exit 0

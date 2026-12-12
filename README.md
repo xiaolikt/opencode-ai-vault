@@ -1,0 +1,119 @@
+# opencode-ai-vault
+
+OpenCode plugin for [`ai-vault`](https://github.com/xiaolikt/ai-vault): one encrypted store per machine
+(`~/.ai-vault`), shared by OpenCode, pi, omp and every other agent on the machine. Import a password once and no
+agent has to ask for it in chat again.
+
+The store, its encryption and the desktop dialogs are the `ai-vault` Rust CLI. This package only adds tools and a
+`/vault` command to OpenCode. The master password and every hidden field are typed into a desktop window
+(zenity on Linux, the CLI's dialog program on Windows, osascript on macOS); they never travel through the
+conversation.
+
+## Install
+
+```sh
+npm i -g @xiaolikt/ai-vault   # the CLI and its prebuilt binary (once per machine)
+```
+
+Then add the plugin to `~/.config/opencode/opencode.json`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["opencode-ai-vault"]
+}
+```
+
+OpenCode installs the npm package itself; `/reload` picks it up without restarting. The plugin depends on
+`@xiaolikt/ai-vault`, so the CLI is also installed beside it if you skip the global install.
+
+First run on a machine: `/vault init` (two windows ask for the new master password). After that the store is
+unlocked on demand, and every agent on the machine shares it.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `vault_status` | Unlock state, entry count, unlock policy, remaining read grants. Never returns secrets. |
+| `vault_list` | Entry metadata only: name, type, username, URIs. |
+| `vault_get` | Read one entry by exact name. The user approves in a window (see `vault.confirm`); a denial is final. |
+| `vault_add` | Create or update an entry. The model supplies name, type and non-secret fields; each secret field is typed by the user in a window. |
+| `vault_import` | Import an unencrypted Bitwarden JSON export. |
+| `vault_init` | Create the store (once per machine). |
+| `vault_lock` | Drop this process's session token and grants. |
+| `vault_audit` | Recent audit lines: who asked for what. Never returns secrets. |
+| `vault_settings` | Show or change machine-wide settings. Changes need the master password. |
+
+Entry types: `login`, `note`, `card`, `identity`, `sshkey`, `bankaccount`, `driverslicense`, `passport`.
+
+Secret fields (`password`, `code`, `number`, `privateKey`, `pin`, `ssn`, …) cannot be passed to `vault_add`; the
+call fails instead of putting a secret into the transcript.
+
+## Command
+
+```
+/vault                     help
+/vault status              unlock state, entry count, policy, grants
+/vault list                entry metadata
+/vault get <name>          read one secret (approval window)
+/vault add [name]          add an entry (secrets typed in windows)
+/vault import <file>       import a Bitwarden JSON export
+/vault init                create the store
+/vault lock                drop this session's token and grants
+/vault audit [n]           recent audit lines
+/vault settings [key val]  show or change settings
+```
+
+## Security model
+
+- **Approval is a window, not a chat message.** Unlocking asks for the master password; `vault_get` asks again
+  unless `vault.confirm` is off (the default, as in pi/omp) — in that mode the unlock is the approval and every
+  read is still written to the audit log. Turn the per-read window on with:
+
+  ```
+  /vault settings vault.confirm true
+  ```
+
+- **No secrets in prompts.** Hidden fields are collected by windows. `vault_get` returns the value to the model by
+  design, so prefer using it directly instead of printing it.
+- **One token per OpenCode process**, signed with the store's host secret (`<store>/.host`, mode 0600). Other
+  processes cannot use a token they find on disk without that secret.
+- **Unlock policy** is machine-wide (`vault.unlock`: `never` / `time` / `every`; `vault.hours` for `time`).
+  Unlike pi/omp, this plugin does not advertise host UI, so a call that needs a window and cannot open one fails
+  with `needs-ui` instead of silently falling back to a terminal prompt.
+- **Lock** drops this process's token and grants; the store itself stays encrypted on disk.
+
+## Environment
+
+| Variable | Meaning |
+|---|---|
+| `AI_VAULT_DIR` | Store directory (default `~/.ai-vault`). |
+| `AI_VAULT_BIN` | Path to an `ai-vault` binary. Point it at the executable, not an npm wrapper. Normally unset. |
+| `AI_VAULT_LANG` | `en` or `zh` for CLI messages and windows. |
+
+## Troubleshooting
+
+- **`needs-ui: …` / no window opens** — there is no usable display (SSH, WSL without an X server, a headless
+  session). Unlock on the desktop once, or set the policy so a live session is reused.
+- **`local vault is locked`** — the token expired (`vault.hours`) or the store was locked elsewhere. Call
+  `vault_list` to unlock again.
+- **`another password window is already open for this store`** — answer or close the existing window first.
+- **`the store already exists`** — `vault_init` is for a fresh machine; use `/vault unlock` (any call that needs
+  the store asks for the password).
+- **`ai-vault CLI not found`** — `npm i -g @xiaolikt/ai-vault`, or set `AI_VAULT_BIN` to a compiled binary.
+
+## Development
+
+```sh
+npm install
+npm run typecheck
+AI_VAULT_DIR=/tmp/avtest PATH="$PWD/test/fakebin:$PATH" DISPLAY=:98 FAKE_PW='test passphrase' bun test/flow.ts
+```
+
+`test/fakebin/zenity` replaces the real zenity so the smoke test never opens a window.
+
+The host-agnostic modules (`cli.ts`, `prompt.ts`, `settings.ts`, `types.ts`, `import-map.ts`, `i18n.ts`) come from
+[`pi-ai-vault`](https://github.com/xiaolikt/ai-vault/tree/main/packages/pi-ai-vault) and are kept in sync with it;
+`src/index.ts` is the OpenCode-specific part.
+
+MIT.

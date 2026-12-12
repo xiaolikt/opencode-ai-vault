@@ -1,0 +1,48 @@
+{
+  "name": "opencode-ai-vault",
+  "version": "0.1.0",
+  "description": "OpenCode plugin for ai-vault: one machine-wide encrypted secret store shared by every agent on the machine.",
+  "type": "module",
+  "license": "MIT",
+  "author": "xiaolikt",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaolikt/opencode-ai-vault.git"
+  },
+  "homepage": "https://github.com/xiaolikt/opencode-ai-vault#readme",
+  "bugs": {
+    "url": "https://github.com/xiaolikt/opencode-ai-vault/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "ai-vault",
+    "vault",
+    "secrets",
+    "password-store",
+    "security"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test/flow.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.5.1",
+    "@xiaolikt/ai-vault": "^0.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.7.0"
+  }
+}
