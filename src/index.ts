@@ -541,12 +541,26 @@ async function readSettings(scope: Scope, signal?: AbortSignal): Promise<Setting
 }
 
 async function toolSettings(scope: Scope, input: { key?: string; value?: string }, signal?: AbortSignal) {
-	if (input.key && input.value === undefined) throw new Error("a value is required when a settings key is given");
-	if (input.key) {
-		const key = input.key;
-		const value = input.value as string;
-		const auth = await ensureUnlocked(scope, signal);
-		const ask = () =>
+	const auth = await ensureUnlocked(scope, signal);
+	if (!input.key) {
+		const settings = await readSettings(scope, signal);
+		return { content: [{ type: "text" as const, text: JSON.stringify(settings, null, 1) }], metadata: {} };
+	}
+	const key = input.key;
+	const value = input.value as string | undefined;
+	if (value === undefined) {
+		const shown = await cli.json<{ ok: boolean; key: string; value: string }>(
+			["settings", key, ...tokenArgs(auth)],
+			callOpts(auth, signal),
+		);
+		return {
+			content: [{ type: "text" as const, text: JSON.stringify(shown, null, 1) }],
+			metadata: { key, value },
+		};
+	}
+	const run = await cli.withPassword(
+		["settings", key, value, ...tokenArgs(auth)],
+		() =>
 			promptSecret(
 				dialogs,
 				tr("ai-vault · master password", "ai-vault · 主密码"),
@@ -554,13 +568,11 @@ async function toolSettings(scope: Scope, input: { key?: string; value?: string 
 				auth.signal ?? signal,
 				undefined,
 				{ reveal: true },
-			);
-		const run = await cli.withPassword(["settings", key, value, ...tokenArgs(auth)], ask, callOpts(auth, signal));
-		const settings = JSON.parse(run.stdout) as Settings;
-		return { content: [{ type: "text" as const, text: JSON.stringify(settings, null, 1) }], metadata: { key, value } };
-	}
-	const settings = await readSettings(scope, signal);
-	return { content: [{ type: "text" as const, text: JSON.stringify(settings, null, 1) }], metadata: {} };
+			),
+		callOpts(auth, signal),
+	);
+	const settings = JSON.parse(run.stdout) as Settings;
+	return { content: [{ type: "text" as const, text: JSON.stringify(settings, null, 1) }], metadata: { key, value } };
 }
 
 // ---------------------------------------------------------------- plugin

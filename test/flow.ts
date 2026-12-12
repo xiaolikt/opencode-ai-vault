@@ -6,6 +6,7 @@
  *   FAKE_PW='test passphrase' bun test/flow.ts
  */
 import { writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import plugin from "../src/index.ts";
@@ -22,6 +23,8 @@ const ctx: any = {
 };
 
 const cleanup = await (plugin as any).setup(ctx);
+assert.deepEqual([...tools.keys()], ["status", "list", "get", "add", "import", "init", "lock", "audit", "settings"]);
+assert.deepEqual(commands.map((c) => c.name), ["vault"]);
 console.log("plugin:", (plugin as any).id, "tools:", [...tools.keys()].join(","), "commands:", commands.map((c) => c.name).join(","));
 const signal = new AbortController().signal;
 const call = async (name: string, input: any = {}) => {
@@ -42,7 +45,13 @@ await call("get", { name: "demo", reason: "smoke test" });
 await call("audit", { limit: 5 });
 await call("settings");
 await call("settings", { key: "vault.confirm", value: "true" });
+const oneSetting = await call("settings", { key: "vault.confirm" });
+assert.equal(JSON.parse(oneSetting.content[0].text).value, "true");
 await call("get", { name: "demo", reason: "confirm on" });
+await call("settings", { key: "vault.confirm", value: "false" });
+const disabled = await call("settings", { key: "vault.confirm" });
+assert.equal(JSON.parse(disabled.content[0].text).value, "false");
+await call("get", { name: "demo", reason: "confirm off" });
 
 const exportFile = join(tmpdir(), "bitwarden-export.json");
 writeFileSync(exportFile, JSON.stringify({ items: [
@@ -56,5 +65,7 @@ delete process.env.FAKE_DENY;
 await call("lock");
 await call("list");
 await call("lock");
+await commands[0].execute({ sessionID: "ses_test", prompt: { text: "settings vault.confirm" }, delivery: "queue" });
 await commands[0].execute({ sessionID: "ses_test", prompt: { text: "help" }, delivery: "queue" });
 await cleanup();
+console.log("OpenCode plugin registration and settings smoke test passed");
