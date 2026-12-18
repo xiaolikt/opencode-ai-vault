@@ -34,7 +34,7 @@ const ctx: any = {
 
 const cleanup = await (plugin as any).setup(ctx);
 const VAULT_TOOLS = ["status", "list", "get", "add", "import", "init", "lock", "audit", "settings"];
-const BW_TOOLS = ["list", "run", "create", "save", "delete"];
+const BW_TOOLS = ["list", "run", "create", "save", "edit", "delete"];
 assert.deepEqual([...tools.keys()], [...VAULT_TOOLS.map((t) => `vault.${t}`), ...BW_TOOLS.map((t) => `bw.${t}`)]);
 assert.deepEqual(commands.map((c) => c.name), ["bw", "vault"]);
 console.log("plugin:", (plugin as any).id, "tools:", [...tools.keys()].join(","), "commands:", commands.map((c) => c.name).join(","));
@@ -147,6 +147,22 @@ assert.equal(made.fields[0].name, "Region");
 assert.equal(text(created).includes("typed-in-window"), false);
 assert.equal(bwLog().includes("typed-in-window"), false, "the secret is on no bw command line");
 assert.equal(dialogs().includes("typed-in-window"), false);
+
+// edit: what is named changes, in one window that lists it; a typed secret goes in a window of its own.
+queue("questions", ["y"]);
+writeFileSync(join(dialogDir, "passwords"), ["re-typed\n"].join(""));
+const edited = await call("bw.edit", { item: "DirectOne", notes: "edited", username: "", secrets: ["password"] });
+assert.equal(edited.isError, undefined, text(edited));
+assert.match(text(edited), /Changed 3 fields on the Bitwarden item "DirectOne"/);
+const sentEdit = bwLog().includes("edit item");
+assert.equal(sentEdit, true, "the edit reached bw");
+assert.equal(text(edited).includes("re-typed"), false);
+assert.equal(dialogs().includes("re-typed"), false);
+// the window listed the change, before → after, with the secret as dots
+const editWindow = dialogs().split("\n").find((line) => line.startsWith("--question") && line.includes("edit item")) ?? "";
+assert.match(editWindow, /username:  octo  →  \(empty\)/);
+assert.match(editWindow, /password:  ••••  →  ••••/);
+assert.doesNotMatch(editWindow, /re-typed|typed-in-window/);
 
 // delete: to the trash by default, after a window that names the item.
 const deletesBefore = bwDeletes().length;

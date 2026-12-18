@@ -23,12 +23,14 @@ import { tr } from "./i18n.js";
 import { settingsCli, type Settings } from "./settings.js";
 import {
 	type BwCreateInput,
+	type BwEditInput,
 	bwUnlocked,
 	lockBitwarden,
 	newOpenCodeBwState,
 	opencodeHost,
 	toolBwCreate,
 	toolBwDelete,
+	toolBwEdit,
 	toolBwList,
 	toolBwRun,
 	toolBwSave,
@@ -848,6 +850,49 @@ export default Plugin.define({
 				options: { namespace: "bw", codemode: true },
 				execute: async (input, context) =>
 					toolBwSave(bw, (name, signal) => readLocalFull(scope, name, signal), input as { name: string; folder?: string }, context.signal),
+			});
+			editor.add({
+				name: "edit",
+				description:
+					"Change one Bitwarden item in place. You name what changes — fields, the name, notes, URIs, custom fields — and everything you leave out stays as it is, including what only Bitwarden keeps. " +
+					"A secret to change is named in `secrets` and typed by the user in a window, after a window that lists every change. A request that changes nothing is refused. For a new item use bw_create.",
+				input: {
+					type: "object",
+					properties: {
+						item: { type: "string", description: "The item to change: name or id (see bw_list); must match exactly one item" },
+						name: { type: "string", description: "A new name for the item" },
+						username: { type: "string", description: "Login: the new username. \"\" clears it" },
+						uri: { type: "array", items: { type: "string" }, description: "Login: the item's URIs, replacing every one it has" },
+						notes: { type: "string", description: "The new notes. \"\" clears them. Never put a secret here" },
+						fields: {
+							type: "object",
+							description:
+								"The type's own NON-SECRET fields to set, by Bitwarden's names. A field not named stays as it is; one named \"\" is cleared. Secret fields go in `secrets`, never here.",
+							additionalProperties: { type: "string" },
+						},
+						secrets: {
+							type: "array",
+							items: { type: "string" },
+							description: "Secret fields to set, by Bitwarden's name (password, totp, code, number, privateKey, pin, ssn…): the user types each one in a window.",
+						},
+						customFields: {
+							type: "object",
+							description: "Custom fields to set, NAME → value, stored as plain text. A field the item lacks is added; one it has is overwritten.",
+							additionalProperties: { type: "string" },
+						},
+						customSecrets: {
+							type: "array",
+							items: { type: "string" },
+							description: "Custom fields the user types in a window, stored hidden: NAME only",
+						},
+						removeCustomFields: { type: "array", items: { type: "string" }, description: "Names of custom fields to remove" },
+						folder: { type: "string", description: "Bitwarden folder to move the item to, by its exact name. Folders are not created." },
+					},
+					required: ["item"],
+					additionalProperties: false,
+				},
+				options: { namespace: "bw", codemode: true },
+				execute: async (input, context) => toolBwEdit(bw, input as BwEditInput, context.signal),
 			});
 			editor.add({
 				name: "delete",

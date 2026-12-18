@@ -18,11 +18,13 @@ import { isSecretField, ITEM_TYPES, parseItemType } from "./import-map.js";
 import {
 	auditEvent,
 	type BitwardenDeleteResult,
+	type BitwardenEditResult,
 	type BitwardenSaveResult,
 	type BwHost,
 	type BwState,
 	createBitwardenItem,
 	deleteBitwardenItem,
+	editBitwardenItem,
 	ensureUnlocked,
 	findBitwardenFolder,
 	lock as lockBw,
@@ -188,6 +190,65 @@ export async function toolBwDelete(
 		// other tool does.
 		if (error instanceof Error && /declined the deletion/i.test(error.message)) {
 			return fail(`user declined deleting "${input.item}" from Bitwarden — do not retry`, { denied: true });
+		}
+		return fail(said(error));
+	}
+}
+
+export interface BwEditInput {
+	item: string;
+	name?: string;
+	username?: string;
+	uri?: string[];
+	notes?: string;
+	fields?: Record<string, string>;
+	secrets?: string[];
+	customFields?: Record<string, string>;
+	customSecrets?: string[];
+	removeCustomFields?: string[];
+	folder?: string;
+}
+
+/** `bw_edit`: change one item in place — what is named changes, the rest stays. A window lists the changes first. */
+export async function toolBwEdit(st: BwState, input: BwEditInput, signal?: AbortSignal): Promise<OcResult<BitwardenEditResult>> {
+	try {
+		// Refused before any window: a login's own secrets given a value. (The
+		// core refuses the rest once the item's type is known, naming the type.)
+		for (const [field, value] of Object.entries(input.fields ?? {})) {
+			if (value && ["password", "totp"].includes(field)) {
+				return fail(`"${field}" is a secret field: name it in \`secrets\` so the user types it in a dialog`);
+			}
+		}
+		const host = opencodeHost(signal);
+		// The folder is resolved before the window so the window can name it.
+		let folderId: string | undefined;
+		if (input.folder?.trim()) folderId = (await findBitwardenFolder(st, host, input.folder, signal)).id;
+		const saved = await editBitwardenItem(
+			st,
+			host,
+			{
+				item: input.item,
+				name: input.name,
+				fields: input.fields,
+				secrets: input.secrets,
+				username: input.username,
+				uris: input.uri,
+				notes: input.notes,
+				customFields: input.customFields,
+				customSecrets: input.customSecrets,
+				removeCustomFields: input.removeCustomFields,
+			},
+			{
+				folderId,
+				folderName: input.folder?.trim() || undefined,
+				askSecret: (label, askSignal) => promptSecret(dialogs, tr("Bitwarden · new value", "Bitwarden · 新值"), label, askSignal ?? signal),
+			},
+			signal,
+		);
+		return ok(`Changed ${saved.changes} ${saved.changes === 1 ? "field" : "fields"} on the Bitwarden item "${saved.name}" (${saved.id}).`, saved);
+	} catch (error) {
+		if (error instanceof Error && /declined the edit/i.test(error.message)) {
+			return fail(`user declined the edit — do not retry`, { denied: true });
 		}
 		return fail(said(error));
 	}

@@ -47,6 +47,7 @@ unlocked on demand, and every agent on the machine shares it.
 | `bw_run` | Run one command with a Bitwarden secret in its environment (`$VAULT_SECRET`); the output comes back scrubbed. |
 | `bw_create` | Create a Bitwarden item directly: the model's non-secret fields, each secret typed by the user in a window. |
 | `bw_save` | Copy one local entry into Bitwarden — created, or the item it came from updated. |
+| `bw_edit` | Change one Bitwarden item in place: only what you name changes, the rest stays; a window lists every change first. |
 | `bw_delete` | Delete a Bitwarden item: to its trash by default, for good with `permanent: true`. Asks every time. |
 
 Entry types: `login`, `note`, `card`, `identity`, `sshkey`, `bankaccount`, `driverslicense`, `passport`.
