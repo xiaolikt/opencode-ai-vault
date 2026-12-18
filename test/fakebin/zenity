@@ -1,10 +1,33 @@
 #!/bin/sh
-# Test double for zenity: a password prompt prints $FAKE_PW (or $FAKE_ENTRY for
-# text entry); a yes/no window is allowed unless $FAKE_DENY=1.
+# Test double for zenity.
+#   --question: allowed ("y"), unless $FAKE_DENY=1, or the next line of $FAKE_DIR/questions is "n".
+#   --password: the next line of $FAKE_DIR/passwords when that file exists (one
+#     line per window, the master password first), else $FAKE_PW (or $FAKE_ENTRY
+#     for a text entry). An exhausted queue cancels the window, as a closed one.
+# Every call is appended to $FAKE_DIR/zenity.log, one line per window.
+DIR="${FAKE_DIR:-/tmp}"
+# One line per window: a newline inside an argument shows as ⏎.
+if [ -n "$FAKE_DIR" ]; then
+  mkdir -p "$DIR"
+  printf '%s' "$*" | tr '\n' '\001' | sed 's/\x01/⏎/g' >> "$DIR/zenity.log"
+  printf '\n' >> "$DIR/zenity.log"
+fi
+take_first() {
+  first="$(head -n 1 "$1" 2>/dev/null)"
+  rest="$(tail -n +2 "$1" 2>/dev/null)"
+  if [ -n "$rest" ]; then printf '%s\n' "$rest" > "$1"; else rm -f "$1"; fi
+  printf '%s\n' "$first"
+}
 case "$*" in
   *--question*|*--confirm*)
+    if [ -n "$FAKE_DIR" ] && [ -f "$DIR/questions" ]; then
+      [ "$(take_first "$DIR/questions")" = "y" ] && exit 0 || exit 1
+    fi
     if [ "$FAKE_DENY" = "1" ]; then exit 1; fi
     exit 0 ;;
 esac
+if [ -n "$FAKE_DIR" ] && [ -f "$DIR/passwords" ]; then
+  take_first "$DIR/passwords"; exit $?
+fi
 if [ -n "$FAKE_ENTRY" ]; then printf '%s\n' "$FAKE_ENTRY"; else printf '%s\n' "$FAKE_PW"; fi
 exit 0

@@ -21,7 +21,19 @@ import { confirmWindow, forDialog, promptSecret, promptText } from "./prompt.js"
 import { ITEM_TYPES, isSecretField, parseItemType } from "./import-map.js";
 import { tr } from "./i18n.js";
 import { settingsCli, type Settings } from "./settings.js";
-import type { ItemType } from "./types.js";
+import {
+	type BwCreateInput,
+	bwUnlocked,
+	lockBitwarden,
+	newOpenCodeBwState,
+	opencodeHost,
+	toolBwCreate,
+	toolBwDelete,
+	toolBwList,
+	toolBwRun,
+	toolBwSave,
+} from "./bitwarden.js";
+import type { ItemType, VaultItem } from "./types.js";
 
 const CLI_MISSING = tr(
 	"ai-vault CLI not found. Install it once (npm i -g @xiaolikt/ai-vault, or point AI_VAULT_BIN at a compiled ai-vault binary).",
@@ -575,12 +587,41 @@ async function toolSettings(scope: Scope, input: { key?: string; value?: string 
 	return { content: [{ type: "text" as const, text: JSON.stringify(settings, null, 1) }], metadata: { key, value } };
 }
 
+/**
+ * One full local entry, secrets included, for a copy to Bitwarden the user
+ * has just approved. A read the CLI wants confirmed is relayed with the
+ * host's signature, as vault_export does in pi: the window named the entry.
+ * `undefined` when there is no such entry.
+ */
+async function readLocalFull(scope: Scope, name: string, signal?: AbortSignal): Promise<VaultItem | undefined> {
+	const auth = await ensureUnlocked(scope, signal);
+	const base = ["get", name, ...tokenArgs(auth)];
+	const opts = callOpts(auth, signal);
+	try {
+		const listed = await cli.json<{ items?: { name: string }[] }>(["list", ...tokenArgs(auth)], opts);
+		if (!(listed.items ?? []).some((entry) => entry.name.toLowerCase() === name.toLowerCase())) return undefined;
+	} catch (error) {
+		throw failure(scope, auth, error);
+	}
+	try {
+		return await cli.json<VaultItem>(base, opts);
+	} catch (error) {
+		if (!(error instanceof CliError) || error.needsUi !== "confirm") throw failure(scope, auth, error);
+		if (!auth.current()) throw new Error("cancelled: vault session changed");
+		const approval = cli.host.approve(auth.token ?? "", name, true);
+		if (!approval) throw new Error("ai-vault: could not sign the read (host secret missing); run /vault unlock again");
+		return await cli.json<VaultItem>([...base, "--answer-stdin", "--approval", approval], { ...opts, stdin: "y\n" });
+	}
+}
+
 // ---------------------------------------------------------------- plugin
 
 export default Plugin.define({
 	id: "ai-vault",
 	async setup(ctx) {
 		const scope: Scope = { epoch: 0, items: 0, cancel: new AbortController(), pending: new Set() };
+		// One Bitwarden session for this process, as one local-vault session.
+		const bw = newOpenCodeBwState();
 
 		await ctx.tool.transform((editor) => {
 			editor.namespace({
@@ -710,9 +751,144 @@ export default Plugin.define({
 				execute: async (input, context) =>
 					toolSettings(scope, input as { key?: string; value?: string }, context.signal),
 			});
+
+			// --- Bitwarden, on the same core pi and omp use ---
+			editor.namespace({
+				name: "bw",
+				description: "The Bitwarden vault through its `bw` CLI. Secrets are typed in desktop windows and never enter the conversation.",
+			});
+			editor.add({
+				name: "list",
+				description:
+					"List Bitwarden items: name, username, URI and id. Metadata only. This is not the local ai-vault store (that is vault_list). Unlocks Bitwarden on first use (master-password window).",
+				input: {
+					type: "object",
+					properties: { search: { type: "string", description: "Substring filter on name, username, or URI" } },
+					additionalProperties: false,
+				},
+				options: { namespace: "bw", codemode: true },
+				execute: async (input, context) => toolBwList(bw, (input as { search?: string }).search, context.signal),
+			});
+			editor.add({
+				name: "run",
+				description:
+					"Run one shell command with a Bitwarden secret in its environment as $VAULT_SECRET (or `env`). The user approves in a window; the output comes back with the secret scrubbed, so it never enters the conversation. " +
+					"field: password (default) | totp (seed) | code (rotating TOTP code) | notes | field:<customFieldName>.",
+				input: {
+					type: "object",
+					properties: {
+						item: { type: "string", description: "Item name or id (see bw_list)" },
+						field: { type: "string", description: "password | totp | code | notes | field:<name> (default: password)" },
+						env: { type: "string", description: "Environment variable name (default VAULT_SECRET)" },
+						command: { type: "string", description: "The shell command to run" },
+					},
+					required: ["item", "command"],
+					additionalProperties: false,
+				},
+				options: { namespace: "bw", codemode: true },
+				execute: async (input, context) =>
+					toolBwRun(bw, input as { item: string; field?: string; env?: string; command: string }, process.cwd(), context.signal),
+			});
+			editor.add({
+				name: "create",
+				description:
+					"Create a new item directly in Bitwarden (nothing in the local store). You supply the name, type and non-secret fields; each secret is typed by the user in a desktop window. " +
+					"A secret you filled in is refused. Asks for confirmation on every call; a name already in the vault is refused (that is an update: bw_save).",
+				input: {
+					type: "object",
+					properties: {
+						name: { type: "string", description: "Name for the new Bitwarden item" },
+						type: { type: "string", description: "login (default) | note | card | identity | sshkey | bankaccount | driverslicense | passport" },
+						username: { type: "string", description: "Login: username (optional)" },
+						uri: { type: "string", description: "Login: site or host URI (optional)" },
+						notes: { type: "string", description: "Notes (optional, never put a secret here)" },
+						fields: {
+							type: "object",
+							description:
+								"The type's own NON-SECRET fields by Bitwarden's names (card: cardholderName, brand, expMonth, expYear; identity: firstName, lastName, email). Secret fields must be left out: the user types each one in a dialog.",
+							additionalProperties: { type: "string" },
+						},
+						secrets: {
+							type: "array",
+							items: { type: "string" },
+							description: "Further secret fields the user should type, by Bitwarden's name (a login's 'totp', a card's 'number'). The type's own secret is always asked for.",
+						},
+						customFields: {
+							type: "object",
+							description: "Custom fields, NAME → value, stored as plain text (e.g. { Region: 'eu-west-1' }). A value you can give is not a secret.",
+							additionalProperties: { type: "string" },
+						},
+						customSecrets: {
+							type: "array",
+							items: { type: "string" },
+							description: "Custom fields the user types in a window, stored hidden: NAME only, e.g. ['API_KEY'].",
+						},
+						folder: { type: "string", description: "Bitwarden folder, by its exact name. Folders are not created." },
+					},
+					required: ["name"],
+					additionalProperties: false,
+				},
+				options: { namespace: "bw", codemode: true },
+				execute: async (input, context) => toolBwCreate(bw, input as BwCreateInput, context.signal),
+			});
+			editor.add({
+				name: "save",
+				description:
+					"Copy one entry from the local ai-vault store into Bitwarden: created, or the item it came from updated. Asks for confirmation; never returns secret values. " +
+					"To change a Bitwarden item that is not in the local store yet, read it first (vault_get falls back to Bitwarden and imports it).",
+				input: {
+					type: "object",
+					properties: {
+						name: { type: "string", description: "Local entry name to copy into Bitwarden" },
+						folder: { type: "string", description: "Bitwarden folder, by its exact name (optional). Folders are not created." },
+					},
+					required: ["name"],
+					additionalProperties: false,
+				},
+				options: { namespace: "bw", codemode: true },
+				execute: async (input, context) =>
+					toolBwSave(bw, (name, signal) => readLocalFull(scope, name, signal), input as { name: string; folder?: string }, context.signal),
+			});
+			editor.add({
+				name: "delete",
+				description:
+					"Delete one Bitwarden item. Asks for confirmation on every call, naming the item that was really matched; a denial is final. " +
+					"By default the item goes to Bitwarden's trash (restorable for 30 days); permanent: true deletes it for good. Never returns secret values.",
+				input: {
+					type: "object",
+					properties: {
+						item: { type: "string", description: "Item name or id (see bw_list); must match exactly one item" },
+						permanent: { type: "boolean", description: "false (default): trash, restorable for 30 days. true: gone for good." },
+					},
+					required: ["item"],
+					additionalProperties: false,
+				},
+				options: { namespace: "bw", codemode: true },
+				execute: async (input, context) => toolBwDelete(bw, input as { item: string; permanent?: boolean }, context.signal),
+			});
 		});
 
 		await ctx.command.transform((editor) => {
+			editor.add({
+				name: "bw",
+				description: tr("Bitwarden: status | list | lock", "Bitwarden：status | list | lock"),
+				execute: async ({ sessionID, prompt, delivery }) => {
+					const sub = (prompt.text.trim().split(/\s+/)[0] || "status").toLowerCase();
+					let text: string;
+					if (sub === "lock") {
+						await lockBitwarden(bw);
+						text = "Tell the user: Bitwarden is locked for this process (its session key is dropped).";
+					} else if (sub === "list") {
+						text = "Call the bw_list tool and report the items' metadata to the user. Do not read any secret.";
+					} else {
+						const unlocked = await bwUnlocked(bw);
+						text = unlocked
+							? "Tell the user: Bitwarden is unlocked for this process (its session key is held in memory; /bw lock drops it)."
+							: "Tell the user: Bitwarden is locked. The next bw_list or bw_run opens the master-password window.";
+					}
+					await ctx.session.prompt({ ...prompt, sessionID, text, delivery });
+				},
+			});
 			editor.add({
 				name: "vault",
 				description: tr("Machine-wide secret store: status, list, get, add, import, init, lock, audit, settings", "全机密码库：status、list、get、add、import、init、lock、audit、settings"),
@@ -729,6 +905,7 @@ export default Plugin.define({
 		return async () => {
 			scope.cancel.abort();
 			await lockNow(scope).catch(() => undefined);
+			await lockBitwarden(bw).catch(() => undefined);
 		};
 	},
 });

@@ -4,8 +4,8 @@ OpenCode plugin for [`ai-vault`](https://github.com/xiaolikt/ai-vault): one encr
 (`~/.ai-vault`), shared by OpenCode, pi, omp and every other agent on the machine. Import a password once and no
 agent has to ask for it in chat again.
 
-The store, its encryption and the desktop dialogs are the `ai-vault` Rust CLI. This package only adds tools and a
-`/vault` command to OpenCode. The master password and every hidden field are typed into a desktop window
+The store, its encryption and the desktop dialogs are the `ai-vault` Rust CLI. This package only adds tools and two
+commands, `/vault` and `/bw`, to OpenCode. The master password and every hidden field are typed into a desktop window
 (zenity on Linux, the CLI's dialog program on Windows, osascript on macOS); they never travel through the
 conversation.
 
@@ -43,6 +43,11 @@ unlocked on demand, and every agent on the machine shares it.
 | `vault_lock` | Drop this process's session token and grants. |
 | `vault_audit` | Recent audit lines: who asked for what. Never returns secrets. |
 | `vault_settings` | Show or change machine-wide settings. Changes need the master password. |
+| `bw_list` | Bitwarden items: name, username, URI, id. Metadata only. Unlocks Bitwarden on first use. |
+| `bw_run` | Run one command with a Bitwarden secret in its environment (`$VAULT_SECRET`); the output comes back scrubbed. |
+| `bw_create` | Create a Bitwarden item directly: the model's non-secret fields, each secret typed by the user in a window. |
+| `bw_save` | Copy one local entry into Bitwarden — created, or the item it came from updated. |
+| `bw_delete` | Delete a Bitwarden item: to its trash by default, for good with `permanent: true`. Asks every time. |
 
 Entry types: `login`, `note`, `card`, `identity`, `sshkey`, `bankaccount`, `driverslicense`, `passport`.
 
@@ -62,6 +67,10 @@ call fails instead of putting a secret into the transcript.
 /vault lock                drop this session's token and grants
 /vault audit [n]           recent audit lines
 /vault settings [key val]  show or change settings
+
+/bw                       Bitwarden: unlock state
+/bw list                  list the items (metadata only)
+/bw lock                  drop this process's Bitwarden session key
 ```
 
 ## Security model
@@ -112,8 +121,10 @@ AI_VAULT_DIR=/tmp/avtest PATH="$PWD/test/fakebin:$PATH" DISPLAY=:98 FAKE_PW='tes
 
 `test/fakebin/zenity` replaces the real zenity so the smoke test never opens a window.
 
-The host-agnostic modules (`cli.ts`, `prompt.ts`, `settings.ts`, `types.ts`, `import-map.ts`, `i18n.ts`) come from
+The host-agnostic modules (`cli.ts`, `prompt.ts`, `settings.ts`, `types.ts`, `import-map.ts`, `i18n.ts`, `bw-core.ts`, `scrub.ts`) come from
 [`pi-ai-vault`](https://github.com/xiaolikt/ai-vault/tree/main/packages/pi-ai-vault) and are kept in sync with it;
-`src/index.ts` is the OpenCode-specific part.
+`src/index.ts` and `src/bitwarden.ts` are the OpenCode-specific parts. The Bitwarden core asks its host for
+six things (the master-password window, a yes/no window, the audit label, a timer, a lock hook) through one
+interface; `opencodeHost` in `src/bitwarden.ts` is OpenCode's answer.
 
 MIT.
