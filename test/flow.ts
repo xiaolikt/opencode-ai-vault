@@ -5,7 +5,7 @@
  *   AI_VAULT_DIR=/tmp/avtest PATH=$PWD/test/fakebin:$PATH DISPLAY=:98 \
  *   FAKE_PW='test passphrase' bun test/flow.ts
  */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
@@ -117,8 +117,67 @@ assert.equal(text(ran).includes("supersecret-value-123"), false, "the secret was
 const runWindow = dialogs().split("\n").find((line) => line.startsWith("--question") && line.includes("run a command")) ?? "";
 // (a newline inside the window's text is written as ⏎, so a window is one line)
 assert.match(runWindow, /TestService \(user: alice\)/);
-assert.match(runWindow, /Field: password/);
+assert.match(runWindow, /Field:  password/);
 assert.match(runWindow, /\$VAULT_SECRET/);
+
+// bitwarden.confirm off: bw.run is a direct use of a secret, so its Allow window follows that
+// setting, as bw_run's does in pi. Turning it off needs the local vault's master password, in a window.
+queue("passwords", ["test passphrase"]);
+const confirmOff = await call("settings", { key: "bitwarden.confirm", value: "false" });
+assert.equal(JSON.parse(text(confirmOff)).bitwarden.confirm, false, text(confirmOff));
+const questionsBefore = dialogs().split("\n").filter((line) => line.startsWith("--question")).length;
+const ranSilently = await call("bw.run", { item: "TestService", command: 'printf %s "$VAULT_SECRET"' });
+assert.equal(ranSilently.details.exit, 0, text(ranSilently));
+assert.equal(text(ranSilently).includes("supersecret-value-123"), false, "the secret was scrubbed from the output");
+assert.equal(
+	dialogs().split("\n").filter((line) => line.startsWith("--question")).length,
+	questionsBefore,
+	"bw.run opens no Allow window with bitwarden.confirm off",
+);
+
+// SSH keys: found by type and by fingerprint, usable as privateKey (LF, final newline), and a key
+// block in any bw.run output is scrubbed, whether or not it is the injected value.
+const sshItem = {
+	id: "ffff6666-6666-4666-8666-666666666666",
+	type: 5,
+	name: "DeployKey",
+	sshKey: { privateKey: "mock-first\r\nmock-last", publicKey: "ssh-ed25519 AAAAMOCK", keyFingerprint: "SHA256:exampleKey" },
+};
+const listFile = join(bwDir, "list.json");
+try {
+	writeFileSync(listFile, JSON.stringify([
+		{ id: "aaaa1111-1111-4111-8111-111111111111", name: "TestService", login: { username: "alice", uris: [{ uri: "https://test.example.com" }, { uri: "https://secondary.example.com" }] } },
+		sshItem,
+	]));
+	const byType = await call("bw.list", { search: "sshkey" });
+	assert.equal(byType.details.count, 1, text(byType));
+	assert.match(text(byType), /DeployKey \| user: - \| type: sshKey \| fingerprint: SHA256:exampleKey/);
+	const byPrint = await call("bw.list", { search: "SHA256:exampleKey" });
+	assert.equal(byPrint.details.count, 1, text(byPrint));
+	assert.equal(text(byType).includes("mock-first"), false, "a listing carries no key");
+	const byAnyUri = await call("bw.list", { search: "secondary.example.com" });
+	assert.equal(byAnyUri.details.count, 1, "every URI is searched, not only the first");
+	rmSync(join(bwDir, "bw.log"), { force: true });
+	await call("bw.list", { sync: true });
+	assert.match(bwLog(), /sync --nointeraction\r?\nlist items --nointeraction/, "sync=true syncs before listing");
+	const key = await call("bw.run", { item: "DeployKey", field: "privateKey", command: 'printf %s "$VAULT_SECRET" | wc -c; printf %s "$VAULT_SECRET"' });
+	assert.equal(key.details.exit, 0, text(key));
+	assert.match(text(key), /\b21\b/, "the key arrived as LF with a final newline: 21 bytes");
+	assert.equal(text(key).includes("mock-first"), false, "the key was scrubbed from the output");
+	const header = "-----BEGIN " + "OPENSSH PRIVATE KEY-----";
+	const echoed = await call("bw.run", { item: "TestService", command: `printf '%s\n' '${header}' mock-key-body '-----END OPENSSH PRIVATE KEY-----'` });
+	assert.match(text(echoed), /BW_SCRUBBED:SSH/, "a key block in a command's output is redacted on its own");
+	assert.equal(JSON.stringify(echoed).includes("mock-key-body"), false);
+	const badField = await call("bw.run", { item: "TestService", field: "publicKey", command: "true" });
+	assert.equal(badField.isError, true, text(badField));
+	assert.match(text(badField), /Invalid field/);
+} finally {
+	rmSync(listFile, { force: true });
+}
+
+// Back on (no password needed), so the rest runs as it did.
+const confirmOn = await call("settings", { key: "bitwarden.confirm", value: "true" });
+assert.equal(JSON.parse(text(confirmOn)).bitwarden.confirm, true, text(confirmOn));
 
 // create: refused before any window when the model supplies a secret.
 const dialogsBefore = dialogs().length;

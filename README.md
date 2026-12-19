@@ -43,8 +43,8 @@ unlocked on demand, and every agent on the machine shares it.
 | `vault_lock` | Drop this process's session token and grants. |
 | `vault_audit` | Recent audit lines: who asked for what. Never returns secrets. |
 | `vault_settings` | Show or change machine-wide settings. Changes need the master password. |
-| `bw_list` | Bitwarden items: name, username, URI, id. Metadata only. Unlocks Bitwarden on first use. |
-| `bw_run` | Run one command with a Bitwarden secret in its environment (`$VAULT_SECRET`); the output comes back scrubbed. |
+| `bw_list` | Bitwarden items: name, username, type, URI, id. Metadata only. Unlocks Bitwarden on first use. Search covers every URI, an SSH key's fingerprint and the type; `sync: true` syncs first. |
+| `bw_run` | Run one command with a Bitwarden secret in its environment (`$VAULT_SECRET`); the output comes back scrubbed. `field: privateKey` hands over an SSH key, LF-terminated. One Allow window per command unless `bitwarden.confirm` is off. |
 | `bw_create` | Create a Bitwarden item directly: the model's non-secret fields, each secret typed by the user in a window. |
 | `bw_save` | Copy one local entry into Bitwarden — created, or the item it came from updated. |
 | `bw_edit` | Change one Bitwarden item in place: only what you name changes, the rest stays; a window lists every change first. |
@@ -83,6 +83,10 @@ call fails instead of putting a secret into the transcript.
   ```
   /vault settings vault.confirm true
   ```
+
+  `bw_run` is a direct use of a Bitwarden secret, so it follows `bitwarden.confirm` in the same way (on by
+  default; turn it off with `/vault settings bitwarden.confirm false`, which needs the master password). The
+  writes — `bw_create`, `bw_save`, `bw_edit` — and `bw_delete` always ask.
 
 - **No secrets in prompts.** Hidden fields are collected by windows. `vault_get` returns the value to the model by
   design, so prefer using it directly instead of printing it.

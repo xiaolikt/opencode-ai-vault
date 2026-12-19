@@ -22,16 +22,17 @@ import {
 	type BitwardenSaveResult,
 	type BwHost,
 	type BwState,
+	approveItem,
 	createBitwardenItem,
 	deleteBitwardenItem,
 	editBitwardenItem,
 	ensureUnlocked,
+	FIELD_RE,
 	findBitwardenFolder,
+	listItems,
 	lock as lockBw,
 	newBwState,
 	planCustomFields,
-	queryBitwarden,
-	resolveItem,
 	runWithSecret,
 	saveLocalItemToBitwarden,
 	secretsToAsk,
@@ -122,13 +123,26 @@ const said = (error: unknown): string => `Bitwarden: ${error instanceof Error ? 
 // The tools
 // ---------------------------------------------------------------------------
 
-/** `bw_list`: Bitwarden's items, metadata only. Unlocks on first use. */
-export async function toolBwList(st: BwState, search: string | undefined, signal?: AbortSignal): Promise<OcResult> {
+/** `bw_list`: Bitwarden's items, metadata only. Unlocks on first use. Reads the CLI's copy; `sync` refreshes it first. */
+export async function toolBwList(st: BwState, input: { search?: string; sync?: boolean }, signal?: AbortSignal): Promise<OcResult> {
 	try {
-		const items = await queryBitwarden(st, opencodeHost(signal), search, signal);
-		const lines = items.map((i) => `- ${i.name} | user: ${i.username || "-"} | ${i.uri || "-"} | id: ${i.id}`);
+		const session = await ensureUnlocked(st, opencodeHost(signal), signal);
+		let items = [...(await listItems(st, session, signal, { fresh: true, sync: input.sync === true }))];
+		items.sort((a, b) => a.name.localeCompare(b.name));
+		const search = input.search?.trim() ?? "";
+		if (search) {
+			// As bw_list in pi: the type, an SSH key's fingerprint, the name, the username and every URI.
+			const query = search.toLowerCase();
+			items = items.filter((i) => `${i.type}\n${i.fingerprint ?? ""}\n${i.name}\n${i.username}\n${i.uris.join("\n")}`.toLowerCase().includes(query));
+		}
+		const lines = items.map(
+			(i) => `- ${i.name || "?"} | user: ${i.username || "-"} | type: ${i.type}${i.fingerprint ? ` | fingerprint: ${i.fingerprint}` : ""} | uri: ${i.uri || "-"} | id: ${i.id}`,
+		);
 		const head = `${items.length} item(s)${search ? ` matching "${forDialog(search, 60)}"` : ""}:\n`;
-		return ok(head + lines.join("\n"), { count: items.length, items });
+		return ok(head + lines.join("\n"), {
+			count: items.length,
+			items: items.map((i) => ({ id: i.id, name: i.name, username: i.username, uri: i.uri, type: i.type, ...(i.fingerprint ? { fingerprint: i.fingerprint } : {}) })),
+		});
 	} catch (error) {
 		return fail(said(error));
 	}
@@ -142,29 +156,37 @@ export async function toolBwRun(
 	signal?: AbortSignal,
 ): Promise<OcResult<{ exit: number; env: string; truncated: boolean }>> {
 	try {
-		const host = opencodeHost(signal);
-		const session = await ensureUnlocked(st, host, signal);
-		const item = await resolveItem(st, session, input.item, signal);
+		// Settled before any window: a request that cannot run is refused, not approved.
 		const field = (input.field ?? "password").trim();
+		if (field !== "privateKey" && !FIELD_RE.test(field)) {
+			throw new Error(`Invalid field "${field}". Use password | privateKey | totp | code | notes | field:<name>.`);
+		}
 		const envName = (input.env ?? "VAULT_SECRET").trim().toUpperCase();
 		if (!/^[A-Z_][A-Z0-9_]*$/.test(envName)) throw new Error(`Invalid env var name "${input.env}".`);
 		if (/^(PATH|HOME|SHELL|USER|PWD|LD_.+|NODE_OPTIONS|BW_.+)$/i.test(envName)) {
 			throw new Error(`Env var name "${envName}" is blocked. Pick a specific name like MYAPP_TOKEN.`);
 		}
-		const allowed = await confirmWindow(
-			dialogs,
+		if (!input.command.trim()) throw new Error("Command is empty.");
+		// The Allow window follows bitwarden.confirm, as bw_run's does in pi: this
+		// is a direct use of a secret, which is what that setting is about. The
+		// core also keeps the approval from outliving the session that made it.
+		const host = opencodeHost(signal);
+		const approved = await approveItem(
+			st,
+			host,
+			"run",
 			tr("Bitwarden · run a command", "Bitwarden · 运行命令"),
-			tr(
-				`Run a command with $${envName} from Bitwarden?\nItem:  ${item.name}${item.username ? ` (user: ${item.username})` : ""}\nField: ${field}\n\n${forDialog(input.command, 300)}`,
-				`用来自 Bitwarden 的 $${envName} 运行命令吗？\n条目: ${item.name}${item.username ? ` (用户: ${item.username})` : ""}\n字段: ${field}\n\n${forDialog(input.command, 300)}`,
-			),
+			input.item,
+			field,
+			`Env:    $${envName}\n${forDialog(input.command, 300)}`,
 			signal,
 		);
-		if (!allowed) {
-			await auditEvent("bw_run", `deny item="${item.name}"`, host.sessionLabel);
-			return fail(`user denied running a command with "${item.name}" — do not retry`, { denied: true });
+		if (!approved) {
+			return fail(`user denied running a command with "${input.item}" — do not retry`, { denied: true });
 		}
-		const { value, itemName } = await secretOf(session, item, field, signal);
+		approved.assertCurrent();
+		const { value, itemName } = await secretOf(approved.session, approved.item, field, signal);
+		approved.assertCurrent();
 		const r = await runWithSecret({ envName, value, command: input.command, cwd, timeoutMs: BW_RUN_TIMEOUT_MS, signal });
 		await auditEvent("bw_run", `allow item="${itemName}" field=${field} env=${envName}`, host.sessionLabel);
 		return ok(r.output, { exit: r.code, env: envName, truncated: r.truncated });

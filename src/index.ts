@@ -762,25 +762,30 @@ export default Plugin.define({
 			editor.add({
 				name: "list",
 				description:
-					"List Bitwarden items: name, username, URI and id. Metadata only. This is not the local ai-vault store (that is vault_list). Unlocks Bitwarden on first use (master-password window).",
+					"List Bitwarden items: name, username, type, URI and id. Metadata only: never passwords, TOTP, notes or field values. This is not the local ai-vault store (that is vault_list). Unlocks Bitwarden on first use (master-password window). " +
+					"Search matches item name, username, any URI, SSH fingerprint, or type (sshKey for SSH keys). Reads the CLI's copy of the vault; retry with sync=true if an expected item is missing.",
 				input: {
 					type: "object",
-					properties: { search: { type: "string", description: "Substring filter on name, username, or URI" } },
+					properties: {
+						search: { type: "string", description: "Substring filter on name, username, any URI, SSH fingerprint, or type (e.g. sshKey)" },
+						sync: { type: "boolean", description: "Sync with the server before listing. Retry with sync=true if an expected item is missing." },
+					},
 					additionalProperties: false,
 				},
 				options: { namespace: "bw", codemode: true },
-				execute: async (input, context) => toolBwList(bw, (input as { search?: string }).search, context.signal),
+				execute: async (input, context) => toolBwList(bw, input as { search?: string; sync?: boolean }, context.signal),
 			});
 			editor.add({
 				name: "run",
 				description:
-					"Run one shell command with a Bitwarden secret in its environment as $VAULT_SECRET (or `env`). The user approves in a window; the output comes back with the secret scrubbed, so it never enters the conversation. " +
-					"field: password (default) | totp (seed) | code (rotating TOTP code) | notes | field:<customFieldName>.",
+					"Run one shell command with a Bitwarden secret in its environment as $VAULT_SECRET (or `env`). The output comes back with the secret scrubbed, so it never enters the conversation. " +
+					"Confirmation follows bitwarden.confirm (on by default): one Allow window per command. " +
+					"field: password (default) | privateKey (SSH key, LF terminated) | totp (seed) | code (rotating TOTP code) | notes | field:<customFieldName>.",
 				input: {
 					type: "object",
 					properties: {
 						item: { type: "string", description: "Item name or id (see bw_list)" },
-						field: { type: "string", description: "password | totp | code | notes | field:<name> (default: password)" },
+						field: { type: "string", description: "password | privateKey (SSH key) | totp | code | notes | field:<name> (default: password)" },
 						env: { type: "string", description: "Environment variable name (default VAULT_SECRET)" },
 						command: { type: "string", description: "The shell command to run" },
 					},
@@ -795,7 +800,7 @@ export default Plugin.define({
 				name: "create",
 				description:
 					"Create a new item directly in Bitwarden (nothing in the local store). You supply the name, type and non-secret fields; each secret is typed by the user in a desktop window. " +
-					"A secret you filled in is refused. Asks for confirmation on every call; a name already in the vault is refused (that is an update: bw_save).",
+					"A secret you filled in is refused. Asks for confirmation on every call; a name already in the vault is refused (to change that item use bw_edit; bw_save copies a local entry).",
 				input: {
 					type: "object",
 					properties: {
