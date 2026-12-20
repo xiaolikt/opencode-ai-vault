@@ -11,8 +11,10 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import plugin from "../src/index.ts";
+import { scrubValues } from "../src/bw-core.ts";
 
 const tools = new Map<string, any>();
+const hooks = new Map<string, any>();
 let namespace = "";
 const commands: any[] = [];
 const ctx: any = {
@@ -27,6 +29,10 @@ const ctx: any = {
 					tools.set(`${namespace}.${t.name}`, t);
 				},
 			}),
+		hook: async (name: string, cb: any) => {
+			hooks.set(name, cb);
+			return { dispose: async () => {} };
+		},
 	},
 	command: { transform: async (cb: any) => cb({ add: (c: any) => commands.push(c) }) },
 	session: { prompt: async (input: any) => console.log("PROMPT>", input.text) },
@@ -37,6 +43,7 @@ const VAULT_TOOLS = ["status", "list", "get", "add", "import", "init", "lock", "
 const BW_TOOLS = ["list", "run", "create", "save", "edit", "delete"];
 assert.deepEqual([...tools.keys()], [...VAULT_TOOLS.map((t) => `vault.${t}`), ...BW_TOOLS.map((t) => `bw.${t}`)]);
 assert.deepEqual(commands.map((c) => c.name), ["bw", "vault"]);
+assert.ok(hooks.has("execute.after"), "the tool-result scrubber is registered");
 console.log("plugin:", (plugin as any).id, "tools:", [...tools.keys()].join(","), "commands:", commands.map((c) => c.name).join(","));
 // Where the fake zenity and the mock bw keep their state for this run.
 const dialogDir = mkdtempSync(join(tmpdir(), "ocvault-dialogs-"));
@@ -174,6 +181,103 @@ try {
 } finally {
 	rmSync(listFile, { force: true });
 }
+
+// Tool results, as they leave any tool: a secret that was handed out or typed is masked if another
+// tool (the shell, a read) prints it back, and a whole OpenSSH key block is redacted on its own.
+const after = hooks.get("execute.after");
+const shellEvent: any = {
+	tool: "shell",
+	status: "completed",
+	codemode: false,
+	sessionID: "ses_test",
+	agent: "build",
+	messageID: "msg_test",
+	id: "call_test",
+	input: { command: "cat out.txt" },
+	result: {
+		content: [
+			{ type: "text", text: "pw is supersecret-value-123 and the key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nmock-key-body\n-----END OPENSSH PRIVATE KEY-----" },
+		],
+		output: {
+			stdout: "re-typed-from-the-ssh-run: mock-first\nmock-last\n",
+			nested: ["b64: " + Buffer.from("supersecret-value-123").toString("base64")],
+		},
+		metadata: { shellID: "sh_1", note: "value: supersecret-value-123" },
+	},
+};
+const beforeResult = JSON.parse(JSON.stringify(shellEvent.result));
+await after(shellEvent);
+assert.deepEqual(shellEvent.result.content[0].type, "text");
+assert.match(shellEvent.result.content[0].text, /\[BW_SCRUBBED:VAULT_SECRET\]/);
+assert.match(shellEvent.result.content[0].text, /\[BW_SCRUBBED:SSH\]/);
+assert.equal(JSON.stringify(shellEvent.result).includes("supersecret-value-123"), false, "the value is gone from the content, output and metadata");
+assert.equal(JSON.stringify(shellEvent.result).includes("mock-key-body"), false, "the key block is gone");
+assert.equal(JSON.stringify(shellEvent.result).includes(Buffer.from("supersecret-value-123").toString("base64")), false, "its base64 is gone too");
+assert.notDeepEqual(shellEvent.result, beforeResult, "the result was rewritten");
+
+// A non-shell tool that echoes a value is scrubbed as well.
+const readEvent: any = {
+	tool: "read",
+	status: "completed",
+	codemode: false,
+	sessionID: "ses_test",
+	agent: "build",
+	messageID: "msg_test",
+	id: "call_test",
+	input: { path: "out.txt" },
+	result: { content: "the file says: supersecret-value-123" },
+};
+await after(readEvent);
+assert.equal(readEvent.result.content, "the file says: [BW_SCRUBBED:VAULT_SECRET]");
+
+// vault_get is the one tool that returns a value by design: it is left as it is.
+const getEvent: any = {
+	tool: "vault_get",
+	status: "completed",
+	codemode: false,
+	sessionID: "ses_test",
+	agent: "build",
+	messageID: "msg_test",
+	id: "call_test",
+	input: { name: "demo" },
+	result: { content: "supersecret-value-123" },
+};
+await after(getEvent);
+assert.equal(getEvent.result.content, "supersecret-value-123", "vault_get is not scrubbed");
+
+// An error's message is scrubbed too.
+const errEvent: any = {
+	tool: "shell",
+	status: "error",
+	codemode: false,
+	sessionID: "ses_test",
+	agent: "build",
+	messageID: "msg_test",
+	id: "call_test",
+	input: { command: "echo x" },
+	error: { message: "it failed on supersecret-value-123" },
+};
+await after(errEvent);
+assert.equal(errEvent.error.message, "it failed on [BW_SCRUBBED:VAULT_SECRET]");
+
+// A key block is redacted in shell output on its own: even with nothing injected yet.
+const header = "-----BEGIN " + "OPENSSH PRIVATE KEY-----";
+const withClearedValues = scrubValues.size;
+scrubValues.clear();
+const sshOnlyEvent: any = {
+	tool: "shell",
+	status: "completed",
+	codemode: false,
+	sessionID: "ses_test",
+	agent: "build",
+	messageID: "msg_test",
+	id: "call_test",
+	input: { command: "cat leaked" },
+	result: { content: [{ type: "text", text: `${header}\nmock-key-body\n-----END OPENSSH PRIVATE KEY-----` }] },
+};
+await after(sshOnlyEvent);
+assert.equal(sshOnlyEvent.result.content[0].text, "[BW_SCRUBBED:SSH]", "a key block is redacted with no active secret");
+assert.equal(withClearedValues > 0, true);
 
 // Back on (no password needed), so the rest runs as it did.
 const confirmOn = await call("settings", { key: "bitwarden.confirm", value: "true" });

@@ -90,6 +90,11 @@ call fails instead of putting a secret into the transcript.
 
 - **No secrets in prompts.** Hidden fields are collected by windows. `vault_get` returns the value to the model by
   design, so prefer using it directly instead of printing it.
+- **Tool output is scrubbed as it leaves the tool.** A value handed to a command by `bw_run` (and its base64, URL
+  and hex forms) is masked if another tool prints it back — the shell reading a file or a variable, a read tool
+  showing what was written. A whole OpenSSH private key block is redacted on its own as `[BW_SCRUBBED:SSH]`, in
+  the shell's output even before anything has been injected. Only `vault_get` is left as it is: it is the one tool
+  that returns a value by design.
 - **One token per OpenCode process**, signed with the store's host secret (`<store>/.host`, mode 0600). Other
   processes cannot use a token they find on disk without that secret.
 - **Unlock policy** is machine-wide (`vault.unlock`: `never` / `time` / `every`; `vault.hours` for `time`).

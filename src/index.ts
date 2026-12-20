@@ -21,6 +21,8 @@ import { confirmWindow, forDialog, promptSecret, promptText } from "./prompt.js"
 import { ITEM_TYPES, isSecretField, parseItemType } from "./import-map.js";
 import { tr } from "./i18n.js";
 import { settingsCli, type Settings } from "./settings.js";
+import { scrubValues } from "./bw-core.js";
+import { scrubDeep, scrubText, type ScrubValue } from "./scrub.js";
 import {
 	type BwCreateInput,
 	type BwEditInput,
@@ -916,6 +918,56 @@ export default Plugin.define({
 				options: { namespace: "bw", codemode: true },
 				execute: async (input, context) => toolBwDelete(bw, input as { item: string; permanent?: boolean }, context.signal),
 			});
+		});
+
+		// Scrub active secrets from every tool result before the model sees it, as
+		// the pi extension does: a value handed to a command by bw.run, or left in a
+		// file or a shell variable it wrote, comes back masked if another tool (the
+		// shell, a read) prints it. A whole OpenSSH key block is redacted on its own,
+		// so the shell's output is scrubbed even before anything was injected.
+		// vault_get is the one tool that returns a value by design; it is left alone.
+		await ctx.tool.hook("execute.after", (event) => {
+			// vault_get is the one tool that returns a value by design; it is left as it is.
+			if (event.tool === "vault_get") return;
+			if (scrubValues.size === 0 && event.tool !== "shell") return;
+			const values: ScrubValue[] = [...scrubValues.values()];
+			if (event.status === "error") {
+				const error = scrubDeep(event.error, values);
+				if (error.changed) event.error = error.value as typeof event.error;
+				return;
+			}
+			let changed = false;
+			let content = event.result.content;
+			if (typeof content === "string") {
+				const scrubbed = scrubText(content, values);
+				if (scrubbed.changed) {
+					content = scrubbed.text;
+					changed = true;
+				}
+			} else if (Array.isArray(content)) {
+				const blocks = content.map((block) => {
+					if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+						const scrubbed = scrubText(block.text, values);
+						if (scrubbed.changed) {
+							changed = true;
+							return { ...block, text: scrubbed.text };
+						}
+					}
+					return block;
+				});
+				if (changed) content = blocks;
+			}
+			const output = event.result.output === undefined ? undefined : scrubDeep(event.result.output, values);
+			const metadata = event.result.metadata === undefined ? undefined : scrubDeep(event.result.metadata, values);
+			if (output?.changed) changed = true;
+			if (metadata?.changed) changed = true;
+			if (!changed) return;
+			event.result = {
+				...event.result,
+				...(content !== undefined ? { content } : {}),
+				...(output?.changed ? { output: output.value } : {}),
+				...(metadata?.changed ? { metadata: metadata.value as typeof event.result.metadata } : {}),
+			};
 		});
 
 		await ctx.command.transform((editor) => {
