@@ -978,8 +978,8 @@ export default Plugin.define({
 					const sub = (prompt.text.trim().split(/\s+/)[0] || "status").toLowerCase();
 					let text: string;
 					if (sub === "lock") {
-						await lockBitwarden(bw);
-						text = "Tell the user: Bitwarden is locked for this process (its session key is dropped).";
+						await lockBitwarden(bw, undefined, { explicit: true });
+						text = "Tell the user: Bitwarden is locked for this process (its session key and the sealed copy are dropped).";
 					} else if (sub === "list") {
 						text = "Call the bw_list tool and report the items' metadata to the user. Do not read any secret.";
 					} else {

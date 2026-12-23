@@ -22,6 +22,7 @@ import {
 	type BitwardenSaveResult,
 	type BwHost,
 	type BwState,
+	type LockOptions,
 	approveItem,
 	createBitwardenItem,
 	deleteBitwardenItem,
@@ -84,9 +85,14 @@ export function newOpenCodeBwState(): BwState {
 	return newBwState();
 }
 
-/** Lock this process's Bitwarden session: its key is dropped, and nothing of it is kept. */
-export async function lockBitwarden(st: BwState, signal?: AbortSignal): Promise<void> {
-	await lockBw(st, "user", opencodeHost(signal));
+/**
+ * Lock this process's Bitwarden session: its key is dropped, and nothing of
+ * it is kept. `/bw lock` is the lock the user asked for, and the sealed key
+ * goes with it. A plugin instance that is merely disposed drops its own copy,
+ * which the next instance finds sealed again.
+ */
+export async function lockBitwarden(st: BwState, signal?: AbortSignal, opts?: LockOptions): Promise<void> {
+	await lockBw(st, opts?.explicit ? "user" : "dispose", opencodeHost(signal), opts);
 }
 
 /** Bitwarden's state for the status line: whether this process holds an unlocked session. */

@@ -71,7 +71,7 @@ call fails instead of putting a secret into the transcript.
 
 /bw                       Bitwarden: unlock state
 /bw list                  list the items (metadata only)
-/bw lock                  drop this process's Bitwarden session key
+/bw lock                  drop this process's Bitwarden session key, and the sealed copy
 ```
 
 ## Security model
@@ -101,6 +101,11 @@ call fails instead of putting a secret into the transcript.
   Unlike pi/omp, this plugin does not advertise host UI, so a call that needs a window and cannot open one fails
   with `needs-ui` instead of silently falling back to a terminal prompt.
 - **Lock** drops this process's token and grants; the store itself stays encrypted on disk.
+- **The sealed Bitwarden key is the machine's.** With `bitwarden.unlock = never`/`time` an unlock is sealed for
+  the next plugin instance. One that is disposed (session end, `/reload`) drops only its own session key, and the
+  next instance opens no password window. `/bw lock` takes the sealed copy, so the call after it asks again.
+  Before a password window opens, the audit (`~/.bw/pi-extension/audit.log`) says why the sealed key was not
+  used (`unlock … sealed-key-miss …`, as in pi-ai-vault's README).
 
 ## Environment
 

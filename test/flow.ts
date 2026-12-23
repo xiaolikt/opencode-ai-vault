@@ -350,5 +350,35 @@ assert.match(bwLog(), /lock --nointeraction/);
 queue("passwords", ["testmaster"]);
 await call("bw.list", { search: "CorpCard" });
 
+// The sealed key is the machine's, not this plugin instance's. With `vault.unlock = never` the
+// store has a machine-wide session, which is what sealing needs: one unlock is sealed, disposing
+// the instance keeps it, and the next instance opens no password window.
+const sealed = join(process.env.AI_VAULT_DIR!, "bitwarden.session.json");
+const passwordWindows = () => dialogs().split("\n").filter((line) => line.includes("--password")).length;
+const waitForSealed = async (present: boolean, what: string) => {
+	for (let i = 0; i < 200 && existsSync(sealed) !== present; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(existsSync(sealed), present, what);
+};
+queue("passwords", ["test passphrase"]);
+await call("settings", { key: "vault.unlock", value: "never" });
+await commands[0].execute({ sessionID: "ses_test", prompt: { text: "lock" }, delivery: "queue" });
+await waitForSealed(false, "/bw lock left the sealed key behind");
+queue("passwords", ["testmaster"]);
+await call("bw.list", { search: "CorpCard" });
+await waitForSealed(true, "the unlock was not sealed for the next plugin instance");
+
 await cleanup();
+await new Promise((resolve) => setTimeout(resolve, 300));
+assert.ok(existsSync(sealed), "disposing the plugin instance deleted the machine's sealed key");
+
+// The next plugin instance, as after /reload or in a new session.
+const disposeAgain = await (plugin as any).setup(ctx);
+const windows = passwordWindows();
+await call("bw.list", { search: "CorpCard" });
+assert.equal(passwordWindows(), windows, "the next plugin instance asked for the password although a key was sealed");
+
+// Only the lock the user asked for takes the sealed copy.
+await commands[2].execute({ sessionID: "ses_test", prompt: { text: "lock" }, delivery: "queue" });
+await waitForSealed(false, "/bw lock left the sealed key behind");
+await disposeAgain();
 console.log("OpenCode plugin registration and settings smoke test passed");
