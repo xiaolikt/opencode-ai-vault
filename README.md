@@ -37,6 +37,7 @@ unlocked on demand, and every agent on the machine shares it.
 | `vault_status` | Unlock state, entry count, unlock policy, remaining read grants. Never returns secrets. |
 | `vault_list` | Entry metadata only: name, type, username, URIs. |
 | `vault_get` | Read one entry by exact name. The user approves in a window (see `vault.confirm`); a denial is final. |
+| `vault_fill` | Fill a local or Bitwarden login password into an OpenCode Browse MCP tab through the local `browse` CLI, without submitting or returning the password. |
 | `vault_add` | Create or update an entry. The model supplies name, type and non-secret fields; each secret field is typed by the user in a window. |
 | `vault_import` | Import an unencrypted Bitwarden JSON export. |
 | `vault_init` | Create the store (once per machine). |
@@ -44,16 +45,34 @@ unlocked on demand, and every agent on the machine shares it.
 | `vault_audit` | Recent audit lines: who asked for what. Never returns secrets. |
 | `vault_settings` | Show or change machine-wide settings. Changes need the master password. |
 | `bw_list` | Bitwarden items: name, username, type, URI, id. Metadata only. Unlocks Bitwarden on first use. Search covers every URI, an SSH key's fingerprint and the type; `sync: true` syncs first. |
-| `bw_run` | Run one command with a Bitwarden secret in its environment (`$VAULT_SECRET`); the output comes back scrubbed. `field: privateKey` hands over an SSH key, LF-terminated. One Allow window per command unless `bitwarden.confirm` is off. |
-| `bw_create` | Create a Bitwarden item directly: the model's non-secret fields, each secret typed by the user in a window. |
+| `bw_run` | Run one command with a Bitwarden secret in its environment (`$VAULT_SECRET`); the output comes back scrubbed. `field: privateKey` hands over an SSH key, LF-terminated. One Allow window per command unless `bitwarden.confirm` is off or the resolved item ID is listed in `bitwarden.allowIds`. |
+| `bw_create` | Create a Bitwarden item directly: the model's non-secret fields, each secret typed by the user in a window. Confirmation follows `bitwarden.confirmCreate` (on by default). |
 | `bw_save` | Copy one local entry into Bitwarden — created, or the item it came from updated. |
-| `bw_edit` | Change one Bitwarden item in place: only what you name changes, the rest stays; a window lists every change first. |
+| `bw_edit` | Change one Bitwarden item in place: only what you name changes, the rest stays; confirmation follows `bitwarden.confirmEdit` (on by default) and a window lists every change first. |
 | `bw_delete` | Delete a Bitwarden item: to its trash by default, for good with `permanent: true`. Asks every time. |
 
 Entry types: `login`, `note`, `card`, `identity`, `sshkey`, `bankaccount`, `driverslicense`, `passport`.
 
 Secret fields (`password`, `code`, `number`, `privateKey`, `pin`, `ssn`, …) cannot be passed to `vault_add`; the
 call fails instead of putting a secret into the transcript.
+
+### Filling a login in Browse MCP
+
+OpenCode Browse is how the agent drives a browser. After taking a Browse snapshot, call `vault_fill` with the
+entry name, the numeric Browse tab id, the password input's `ref` from that snapshot, and the exact trusted
+origin:
+
+```json
+{ "name": "Example", "tab": 123, "ref": "e12", "origin": "https://login.example.com" }
+```
+
+For live Bitwarden, add `"source": "bitwarden"` and use the Bitwarden item ID from `bw_list` as `name`. The
+plugin pipes the password over stdin to `~/.local/bin/browse` (or the absolute path in `AI_VAULT_BROWSE_BIN`),
+on the same relay Browse MCP uses. Only visible, editable top-level password inputs on HTTPS (or HTTP on
+loopback) are filled. The current page origin is rechecked in the same operation as the write and must match a
+saved URI on the entry; an entry with no URI asks for a separate one-time approval. The password never enters a
+tool result, the conversation or the clipboard, and `vault_fill` never submits the form — submit separately
+with Browse after it succeeds. Avoid using it on untrusted pages or while recording your screen.
 
 ## Command
 
@@ -84,9 +103,14 @@ call fails instead of putting a secret into the transcript.
   /vault settings vault.confirm true
   ```
 
-  `bw_run` is a direct use of a Bitwarden secret, so it follows `bitwarden.confirm` in the same way (on by
-  default; turn it off with `/vault settings bitwarden.confirm false`, which needs the master password). The
-  writes — `bw_create`, `bw_save`, `bw_edit` — and `bw_delete` always ask.
+  `bw_run` and `vault_fill` with `source: "bitwarden"` are direct uses of a Bitwarden secret, so they follow
+  `bitwarden.confirm` in the same way (on by default; turn it off with `/vault settings bitwarden.confirm false`,
+  which needs the master password). `bw_create` and `bw_edit` follow `bitwarden.confirmCreate` and
+  `bitwarden.confirmEdit` (both on by default). `bw_save` and `bw_delete` always ask. With
+  `bitwarden.confirm` on, `bitwarden.allowIds` is a comma-separated list of full Bitwarden item UUIDs exempt
+  from direct-use confirmation (`none` clears it); names never match. Changing policy or exemptions needs the
+  master password. After updating, check `ai-vault audit` for local decisions and the plugin's `approval` lines
+  in `~/.bw/pi-extension/audit.log`.
 
 - **No secrets in prompts.** Hidden fields are collected by windows. `vault_get` returns the value to the model by
   design, so prefer using it directly instead of printing it.
@@ -113,6 +137,7 @@ call fails instead of putting a secret into the transcript.
 |---|---|
 | `AI_VAULT_DIR` | Store directory (default `~/.ai-vault`). |
 | `AI_VAULT_BIN` | Path to an `ai-vault` binary. Point it at the executable, not an npm wrapper. Normally unset. |
+| `AI_VAULT_BROWSE_BIN` | Absolute path to the local `browse` CLI used by `vault_fill`. Defaults to `~/.local/bin/browse` (`browse.exe` on Windows); PATH is never searched. |
 | `AI_VAULT_LANG` | `en` or `zh` for CLI messages and windows. |
 
 ## Troubleshooting
@@ -132,11 +157,12 @@ call fails instead of putting a secret into the transcript.
 npm install
 npm run typecheck
 AI_VAULT_DIR=/tmp/avtest PATH="$PWD/test/fakebin:$PATH" DISPLAY=:98 FAKE_PW='test passphrase' bun test/flow.ts
+bun test/fill.ts
 ```
 
 `test/fakebin/zenity` replaces the real zenity so the smoke test never opens a window.
 
-The host-agnostic modules (`cli.ts`, `prompt.ts`, `settings.ts`, `types.ts`, `import-map.ts`, `i18n.ts`, `bw-core.ts`, `scrub.ts`) come from
+The host-agnostic modules (`cli.ts`, `prompt.ts`, `settings.ts`, `types.ts`, `import-map.ts`, `i18n.ts`, `bw-core.ts`, `browse.ts`, `scrub.ts`) come from
 [`pi-ai-vault`](https://github.com/xiaolikt/ai-vault/tree/main/packages/pi-ai-vault) and are kept in sync with it;
 `src/index.ts` and `src/bitwarden.ts` are the OpenCode-specific parts. The Bitwarden core asks its host for
 six things (the master-password window, a yes/no window, the audit label, a timer, a lock hook) through one

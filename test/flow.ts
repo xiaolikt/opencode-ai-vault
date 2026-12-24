@@ -39,7 +39,7 @@ const ctx: any = {
 };
 
 const cleanup = await (plugin as any).setup(ctx);
-const VAULT_TOOLS = ["status", "list", "get", "add", "import", "init", "lock", "audit", "settings"];
+const VAULT_TOOLS = ["status", "list", "get", "fill", "add", "import", "init", "lock", "audit", "settings"];
 const BW_TOOLS = ["list", "run", "create", "save", "edit", "delete"];
 assert.deepEqual([...tools.keys()], [...VAULT_TOOLS.map((t) => `vault.${t}`), ...BW_TOOLS.map((t) => `bw.${t}`)]);
 assert.deepEqual(commands.map((c) => c.name), ["bw", "vault"]);
@@ -282,6 +282,48 @@ assert.equal(withClearedValues > 0, true);
 // Back on (no password needed), so the rest runs as it did.
 const confirmOn = await call("settings", { key: "bitwarden.confirm", value: "true" });
 assert.equal(JSON.parse(text(confirmOn)).bitwarden.confirm, true, text(confirmOn));
+
+// Operation approvals: bitwarden.allowIds exempts one resolved item UUID from
+// direct-use confirmation while bitwarden.confirm stays on. Names never match.
+queue("passwords", ["test passphrase"]);
+const allow = await call("settings", {
+	key: "bitwarden.allowIds",
+	value: "aaaa1111-1111-4111-8111-111111111111",
+});
+assert.equal(
+	JSON.parse(text(allow)).bitwarden.allowIds.includes("aaaa1111-1111-4111-8111-111111111111"),
+	true,
+	text(allow),
+);
+const allowQuestions = dialogs().split("\n").filter((line) => line.startsWith("--question")).length;
+const allowedRun = await call("bw.run", { item: "TestService", command: 'printf %s "$VAULT_SECRET"' });
+assert.equal(allowedRun.details.exit, 0, text(allowedRun));
+assert.equal(
+	dialogs().split("\n").filter((line) => line.startsWith("--question")).length,
+	allowQuestions,
+	"bitwarden.allowIds exempts the resolved item id",
+);
+queue("passwords", ["test passphrase"]);
+await call("settings", { key: "bitwarden.allowIds", value: "none" });
+
+// bitwarden.confirmCreate=false skips the item confirmation for bw_create, but
+// still opens the window that collects each secret.
+queue("passwords", ["test passphrase"]);
+const noCreateConfirm = await call("settings", { key: "bitwarden.confirmCreate", value: "false" });
+assert.equal(JSON.parse(text(noCreateConfirm)).bitwarden.confirmCreate, false, text(noCreateConfirm));
+const createCallsBefore = bwCreates().length;
+const createQuestions = dialogs().split("\n").filter((line) => line.startsWith("--question")).length;
+queue("passwords", ["typed-in-window"]);
+const noConfirm = await call("bw.create", { name: "NoConfirm" });
+assert.equal(noConfirm.isError, undefined, text(noConfirm));
+assert.equal(bwCreates().length, createCallsBefore + 1);
+assert.equal(
+	dialogs().split("\n").filter((line) => line.startsWith("--question")).length,
+	createQuestions,
+	"confirmCreate=false skips only the item confirmation window",
+);
+queue("passwords", ["test passphrase"]);
+await call("settings", { key: "bitwarden.confirmCreate", value: "true" });
 
 // create: refused before any window when the model supplies a secret.
 const dialogsBefore = dialogs().length;

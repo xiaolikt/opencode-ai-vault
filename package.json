@@ -1,6 +1,6 @@
 {
   "name": "opencode-ai-vault",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "OpenCode plugin for ai-vault: one machine-wide encrypted secret store shared by every agent on the machine.",
   "type": "module",
   "license": "MIT",
@@ -46,7 +46,7 @@
   },
   "dependencies": {
     "@opencode/plugin": "^2.5.1",
-    "@xiaolikt/ai-vault": "^0.24.1"
+    "@xiaolikt/ai-vault": "^0.25.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

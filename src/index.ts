@@ -16,12 +16,13 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { Plugin } from "@opencode/plugin";
-import { CliError, VaultCli } from "./cli.js";
+import { CliError, EXIT, VaultCli } from "./cli.js";
 import { confirmWindow, forDialog, promptSecret, promptText } from "./prompt.js";
 import { ITEM_TYPES, isSecretField, parseItemType } from "./import-map.js";
 import { tr } from "./i18n.js";
 import { settingsCli, type Settings } from "./settings.js";
-import { scrubValues } from "./bw-core.js";
+import { auditEvent, approveItem, getItemById, scrubValues, type BwState } from "./bw-core.js";
+import { browseLaunch, fillPassword, matchesOrigin, validTarget } from "./browse.js";
 import { scrubDeep, scrubText, type ScrubValue } from "./scrub.js";
 import {
 	type BwCreateInput,
@@ -329,6 +330,177 @@ function itemResult(stdout: string, name: string, auth: Auth) {
 	return {
 		content: [{ type: "text" as const, text: JSON.stringify(item, null, 1) }],
 		metadata: { item: name, via, mode: auth.mode },
+	};
+}
+
+/** One field of a local entry, by name. The value is never printed by a caller. */
+function localSecretOf(item: VaultItem, field: string): string | undefined {
+	const data = (item.data ?? {}) as Record<string, unknown>;
+	const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
+	if (field === "password") {
+		return text(item.password) ?? text(data.password) ?? text(data[ITEM_TYPES[item.type]?.primary ?? ""]);
+	}
+	if (field === "notes") return text(item.notes);
+	if (field.startsWith("field:")) {
+		const name = field.slice(6);
+		return text(item.fields?.find((f) => f.name === name)?.value);
+	}
+	return text(data[field]);
+}
+
+interface BrowserSecretRead {
+	auth: Auth;
+	itemName: string;
+	value: string;
+	uris: string[];
+}
+
+/**
+ * Read a local login's password for a browser fill, with the host
+ * confirmation window and signed approval relay. The value stays in memory and
+ * goes straight to the Browse CLI; it never enters a tool result or transcript.
+ */
+async function readLocalSecretForFill(
+	scope: Scope,
+	name: string,
+	origin: string,
+	tab: number,
+	ref: string,
+	signal?: AbortSignal,
+): Promise<BrowserSecretRead> {
+	const auth = await ensureUnlocked(scope, signal);
+	const reason = `Browse origin=${origin} tab=${tab} ref=${ref}`;
+	const base = ["get", name, "--reason", reason, ...tokenArgs(auth), "--json"];
+	const cancelled = () => new Error(tr("cancelled: vault session changed", "已取消：密码库会话已更改"));
+	const runRead = async (extra: string[] = [], stdin?: string): Promise<string> => {
+		// AI_VAULT_NO_UI: the confirmation is this host's window, with the caller's
+		// wording; the CLI's own window says the value enters the conversation.
+		const run = await cli.run([...base, ...extra], {
+			...callOpts(auth, signal),
+			...(stdin !== undefined ? { stdin } : {}),
+			env: { AI_VAULT_NO_UI: "1" },
+		});
+		if (!auth.current()) throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
+		return run.stdout;
+	};
+	let stdout: string;
+	try {
+		try {
+			stdout = await runRead();
+		} catch (error) {
+			if (!(error instanceof CliError) || error.needsUi !== "confirm") throw error;
+			const allowed = await confirmWindow(
+				dialogs,
+				tr("ai-vault · fill in browser", "ai-vault · 填入浏览器"),
+				tr(
+					`Entry: ${forDialog(name)}\nRequester: OpenCode\nReason: ${forDialog(reason, 160)}\nTab: ${tab}\nURL: ${forDialog(origin, 300)}\nField: ${forDialog(ref, 64)}\n\nAllowing lets this requester read it again for 5 minutes. The value is typed into the page, not shown in the conversation.`,
+					`条目: ${forDialog(name)}\n请求方: OpenCode\n原因: ${forDialog(reason, 160)}\n标签页: ${tab}\n网址: ${forDialog(origin, 300)}\n字段: ${forDialog(ref, 64)}\n\n允许后 5 分钟内同一请求方可再次读取。值只会输入页面，不会进入对话。`,
+				),
+				auth.signal ?? signal,
+			);
+			if (!auth.current()) throw cancelled();
+			// Relaying is the host's privilege: sign the answer under the host
+			// secret so the CLI can tell it from the model's own shell.
+			const approval = cli.host.approve(auth.token ?? "", name, allowed);
+			if (!approval) throw new Error("cannot relay an approval: no host secret for this session — run /vault unlock again");
+			stdout = await runRead(["--answer-stdin", "--approval", approval], allowed ? "y\n" : "n\n");
+		}
+		let item: VaultItem;
+		try {
+			item = JSON.parse(stdout) as VaultItem;
+		} catch {
+			throw new Error("ai-vault returned an unreadable entry");
+		}
+		const itemName = item.name ?? name;
+		const value = localSecretOf(item, "password");
+		if (!value) throw new Error(`Field "password" is empty or missing on item "${itemName}".`);
+		return { auth, itemName, value, uris: item.uris ?? [] };
+	} catch (error) {
+		if (error instanceof Error) throw error;
+		throw new Error(String(error));
+	}
+}
+
+export interface FillInput {
+	name: string;
+	source?: string;
+	tab: number;
+	ref: string;
+	origin: string;
+}
+
+/**
+ * `vault_fill`: fill a local or Bitwarden password into an OpenCode Browse
+ * MCP tab through the local `browse` CLI on the same relay. The password is
+ * piped over stdin to the CLI, never through a tool result or the clipboard.
+ */
+async function toolFill(scope: Scope, bw: BwState, input: FillInput, signal?: AbortSignal) {
+	const { tab, ref, origin, source = "local" } = input;
+	const name = input.name.trim();
+	if (!name || !validTarget({ tab, ref, origin }) || (source !== "local" && source !== "bitwarden")) {
+		throw new Error("Expected a login, numeric tab, password ref and exact HTTPS origin (HTTP only on loopback).");
+	}
+	const launch = browseLaunch();
+	if (!launch) throw new Error("Browse CLI not found. Install browse or set AI_VAULT_BROWSE_BIN to its absolute path.");
+	const target = `origin=${origin} tab=${tab} ref=${ref}`;
+	let password: string;
+	let uris: string[];
+	let current: () => void;
+	let fillSignal = signal;
+	if (source === "bitwarden") {
+		const host = opencodeHost(signal);
+		const approved = await approveItem(
+			bw,
+			host,
+			"fill",
+			tr("Bitwarden: fill in Browse", "Bitwarden：填入浏览器"),
+			name,
+			"password",
+			`Browse: ${target}\nFill the password only; do not submit.`,
+			signal,
+		);
+		if (!approved) throw new Error("User declined the browser fill — do not retry.");
+		current = approved.assertCurrent;
+		// Check the URIs from the very same read as the password, not cached list metadata.
+		const { login } = await getItemById(approved.session, approved.item.id, signal);
+		if (!login?.password) throw new Error("No password on this Bitwarden login.");
+		uris = (login.uris ?? []).map((u) => u.uri ?? "");
+		password = login.password;
+	} else {
+		const read = await readLocalSecretForFill(scope, name, origin, tab, ref, signal);
+		fillSignal = read.auth.signal ?? signal;
+		current = () => {
+			if (!read.auth.current()) throw new Error("Vault session changed.");
+		};
+		uris = read.uris;
+		password = read.value;
+	}
+	current();
+	if (uris.length && !uris.some((uri) => matchesOrigin(uri, origin))) {
+		throw new Error("The login origin does not match a saved URI. Password not sent to Browse.");
+	}
+	if (!uris.length) {
+		const allowed = await confirmWindow(
+			dialogs,
+			tr("Confirm login origin", "确认登录网站"),
+			tr(
+				`No saved URI for ${forDialog(name)}. Fill its password once at ${origin} (tab ${tab}, ${ref})?`,
+				`「${forDialog(name)}」没有保存网址。允许本次将密码填入 ${origin}（标签页 ${tab}，${ref}）吗？`,
+			),
+			fillSignal,
+		);
+		if (!allowed) throw new Error("Login origin not approved — do not retry.");
+		current();
+	}
+	try {
+		await fillPassword(launch, { tab, ref, origin }, password, fillSignal);
+	} catch (error) {
+		throw new Error(error instanceof Error ? error.message : String(error));
+	}
+	await auditEvent("fill", `success source=${source} item="${forDialog(name)}" ${target}`, opencodeHost(signal).sessionLabel);
+	return {
+		content: [{ type: "text" as const, text: tr("Password filled. No submit requested.", "密码已填入，未提交。") }],
+		metadata: { ok: true, source, item: name },
 	};
 }
 
@@ -669,6 +841,28 @@ export default Plugin.define({
 					toolGet(scope, input as { name: string; reason?: string }, context.signal),
 			});
 			editor.add({
+				name: "fill",
+				description:
+					"Fill a local or Bitwarden login password into an OpenCode Browse MCP tab through the local `browse` CLI, without submitting. " +
+					"Use after taking a Browse snapshot: pass the login name (local vault entry name, or Bitwarden item ID with source=bitwarden), the numeric tab ID, the password input ref (e.g. e12) and the exact trusted origin (e.g. https://login.example.com). " +
+					"Only visible top-level password inputs on HTTPS (or HTTP loopback) are filled. The origin must match a saved URI; an entry with no saved URI asks for one-time approval. " +
+					"The password never enters the conversation, a tool result or the clipboard. Submit separately with Browse after success.",
+				input: {
+					type: "object",
+					properties: {
+						name: { type: "string", description: "Local login entry name, or Bitwarden item ID with source=bitwarden" },
+						source: { type: "string", enum: ["local", "bitwarden"], description: "Where to read the login from (default: local ai-vault)" },
+						tab: { type: "integer", minimum: 1, description: "Numeric tab ID from Browse MCP" },
+						ref: { type: "string", pattern: "^[ea][0-9]+$", description: "Password input ref from the current Browse snapshot, e.g. e12" },
+						origin: { type: "string", description: "Exact trusted login origin, e.g. https://login.example.com (no path or trailing slash)" },
+					},
+					required: ["name", "tab", "ref", "origin"],
+					additionalProperties: false,
+				},
+				options: { namespace: "vault", codemode: true },
+				execute: async (input, context) => toolFill(scope, bw, input as FillInput, context.signal),
+			});
+			editor.add({
 				name: "add",
 				description:
 					"Create or update an entry in the machine-wide ai-vault store (login, note, card, identity, sshkey, bankaccount, driverslicense, passport). You supply the name, type and non-secret fields; every secret field is typed by the user in a desktop window. NEVER put a secret value in 'fields' or in the conversation.",
@@ -781,7 +975,7 @@ export default Plugin.define({
 				name: "run",
 				description:
 					"Run one shell command with a Bitwarden secret in its environment as $VAULT_SECRET (or `env`). The output comes back with the secret scrubbed, so it never enters the conversation. " +
-					"Confirmation follows bitwarden.confirm (on by default): one Allow window per command. " +
+					"Confirmation follows bitwarden.confirm (on by default; items listed in bitwarden.allowIds are exempt): one Allow window per command. " +
 					"field: password (default) | privateKey (SSH key, LF terminated) | totp (seed) | code (rotating TOTP code) | notes | field:<customFieldName>.",
 				input: {
 					type: "object",
@@ -802,7 +996,7 @@ export default Plugin.define({
 				name: "create",
 				description:
 					"Create a new item directly in Bitwarden (nothing in the local store). You supply the name, type and non-secret fields; each secret is typed by the user in a desktop window. " +
-					"A secret you filled in is refused. Asks for confirmation on every call; a name already in the vault is refused (to change that item use bw_edit; bw_save copies a local entry).",
+					"A secret you filled in is refused. Confirmation follows bitwarden.confirmCreate (default on). A name already in the vault is refused (to change that item use bw_edit; bw_save copies a local entry).",
 				input: {
 					type: "object",
 					properties: {
@@ -862,7 +1056,7 @@ export default Plugin.define({
 				name: "edit",
 				description:
 					"Change one Bitwarden item in place. You name what changes — fields, the name, notes, URIs, custom fields — and everything you leave out stays as it is, including what only Bitwarden keeps. " +
-					"A secret to change is named in `secrets` and typed by the user in a window, after a window that lists every change. A request that changes nothing is refused. For a new item use bw_create.",
+					"A secret to change is named in `secrets` and typed by the user in a window, after a window that lists every change (by default bitwarden.confirmEdit shows the changes first). A request that changes nothing is refused. For a new item use bw_create.",
 				input: {
 					type: "object",
 					properties: {

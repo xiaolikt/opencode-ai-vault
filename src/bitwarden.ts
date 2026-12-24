@@ -24,6 +24,7 @@ import {
 	type BwState,
 	type LockOptions,
 	approveItem,
+	approvalFor,
 	createBitwardenItem,
 	deleteBitwardenItem,
 	editBitwardenItem,
@@ -296,6 +297,7 @@ export async function toolBwSave(
 		const host = opencodeHost(signal);
 		const item = await readLocal(input.name, signal);
 		if (!item) return fail(`no such local entry: "${input.name}"`);
+		await approvalFor("export", host.sessionLabel, signal);
 		const allowed = await confirmWindow(
 			dialogs,
 			tr("Bitwarden · save to Bitwarden", "Bitwarden · 保存到 Bitwarden"),
@@ -368,15 +370,17 @@ export async function toolBwCreate(st: BwState, input: BwCreateInput, signal?: A
 			...(input.notes ? [`Notes: ${forDialog(input.notes, 120)}`] : []),
 		];
 		const folder = input.folder?.trim();
-		const allowed = await confirmWindow(
-			dialogs,
-			tr("Bitwarden · create item", "Bitwarden · 新建条目"),
-			tr(
-				`Create the ${kind} "${forDialog(input.name)}" in Bitwarden?${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\nFolder: ${forDialog(folder, 80)}` : ""}\n\nA window opens next for each hidden field. Nothing enters the conversation.`,
-				`在 Bitwarden 新建${kind}「${forDialog(input.name)}」吗？${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\n文件夹: ${forDialog(folder, 80)}` : ""}\n\n接下来每个隐藏字段弹一个窗口。密钥不会进入对话。`,
-			),
-			signal,
-		);
+		const allowed =
+			(await approvalFor("create", host.sessionLabel, signal)) === "allow" ||
+			(await confirmWindow(
+				dialogs,
+				tr("Bitwarden · create item", "Bitwarden · 新建条目"),
+				tr(
+					`Create the ${kind} "${forDialog(input.name)}" in Bitwarden?${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\nFolder: ${forDialog(folder, 80)}` : ""}\n\nA window opens next for each hidden field. Nothing enters the conversation.`,
+					`在 Bitwarden 新建${kind}「${forDialog(input.name)}」吗？${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\n文件夹: ${forDialog(folder, 80)}` : ""}\n\n接下来每个隐藏字段弹一个窗口。密钥不会进入对话。`,
+				),
+				signal,
+			));
 		if (!allowed) {
 			await auditEvent("bw.create", `deny item="${forDialog(input.name, 80)}"`, host.sessionLabel);
 			return fail(`user denied creating "${input.name}" in Bitwarden — do not retry`, { denied: true });
